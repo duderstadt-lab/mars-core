@@ -283,10 +283,7 @@ public class BuildDnaArchiveCommand extends DynamicCommand implements Command,
 			DnaMolecule dnaMolecule = new DnaMolecule(MarsMath.getUUID58());
 			dnaMolecule.setMetadataUID(metadata1.getUID());
 			dnaMolecule.setImage(metadata1.getImage(0).getImageID());
-			dnaMolecule.setParameter("Dna_Top_X1", dnaSegment.getX1());
-			dnaMolecule.setParameter("Dna_Top_Y1", dnaSegment.getY1());
-			dnaMolecule.setParameter("Dna_Bottom_X2", dnaSegment.getX2());
-			dnaMolecule.setParameter("Dna_Bottom_Y2", dnaSegment.getY2());
+			DnaMolecule.setDNASegment(dnaMolecule, dnaSegment);
 
 			MarsTable mergedTable = new MarsTable();
 
