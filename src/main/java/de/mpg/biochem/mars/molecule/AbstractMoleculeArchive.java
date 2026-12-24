@@ -1000,7 +1000,7 @@ public abstract class AbstractMoleculeArchive<M extends Molecule, I extends Mars
 
 		metadataMap.remove(metaUID);
 
-		properties().setNumberOfMetadatas(metadataMap.size());
+		properties().setNumberOfMetadatas(getNumberOfMetadatas());
 	}
 
 	/**
@@ -1187,7 +1187,7 @@ public abstract class AbstractMoleculeArchive<M extends Molecule, I extends Mars
 		else {
 			moleculeMap.remove(UID);
 		}
-		properties().setNumberOfMolecules(moleculeMap.size());
+		properties().setNumberOfMolecules(getNumberOfMolecules());
 	}
 
 	/**
