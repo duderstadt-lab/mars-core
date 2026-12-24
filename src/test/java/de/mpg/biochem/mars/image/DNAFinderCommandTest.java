@@ -36,7 +36,11 @@ import net.imagej.Dataset;
 import net.imagej.DatasetService;
 import net.imagej.axis.Axes;
 import net.imagej.axis.AxisType;
+import net.imglib2.RandomAccess;
+import net.imglib2.type.numeric.RealType;
 import net.imagej.ops.OpService;
+
+import java.util.Random;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -224,6 +228,59 @@ public class DNAFinderCommandTest {
 		assertTrue(Math.abs(20 - dnaTable.getValue(DNASegment.LENGTH, 5)) < TOLERANCE,
 			"length is off by more than the tolerance. Should be 20 was " + dnaTable
 				.getValue(DNASegment.LENGTH, 5));
+	}
+
+	/** Finds DNAs of any brightness with the same settings, but no spot pairs. */
+	@Test
+	void findsDNAsButNotSpotPairs() {
+		for (double brightness : new double[] { 0.1, 1, 10 }) {
+			final DNAFinderCommand finder = new DNAFinderCommand();
+			finder.setContext(context);
+			finder.setDataset(simulateDNAAndSpots(brightness));
+			finder.setT(0);
+			finder.setOptimalDNALength(30);
+			finder.setGenerateDNATable(true);
+
+			finder.run();
+			final MarsTable table = finder.getDNATable();
+			assertEquals(1, table.getRowCount(), "Brightness " + brightness);
+			assertEquals(20, table.getValue(DNASegment.X1, 0), 0.5);
+			assertEquals(15, table.getValue(DNASegment.Y1, 0), 0.5);
+			assertEquals(45, table.getValue(DNASegment.Y2, 0), 0.5);
+			assertTrue(table.getValue(DNASegment.CONTINUITY, 0) > 0.7);
+
+			// The outer edges of the spots have the same distance.
+			finder.setMinimumContinuity(0);
+			finder.run();
+			assertEquals(2, finder.getDNATable().getRowCount(), "Brightness " +
+				brightness);
+		}
+	}
+
+	/**
+	 * A DNA at X = 20 from Y = 15 to 45 and two spots at X = 50, with their outer
+	 * edges at about the same Y.
+	 */
+	private Dataset simulateDNAAndSpots(final double brightness) {
+		final Dataset dataset = datasetService.create(new long[] { 70, 60, 2 },
+			"DNA and spots", new AxisType[] { Axes.X, Axes.Y, Axes.TIME }, 16, false,
+			false);
+		final Random random = new Random(1);
+		final RandomAccess<? extends RealType<?>> ra = dataset.getImgPlus().randomAccess();
+		final Gaussian2D[] spots = { new Gaussian2D(0, 3000, 50, 17, 1.5),
+			new Gaussian2D(0, 3000, 50, 43, 1.5) };
+		for (int x = 0; x < 70; x++)
+			for (int y = 0; y < 60; y++) {
+				double value = 500 + 10 * random.nextGaussian();
+				// Points along the DNA, blurred.
+				for (double yDNA = 15; yDNA <= 45; yDNA += 0.5)
+					value += brightness * new Gaussian2D(0, 400, 20, yDNA, 1.5)
+						.getValue(x, y);
+				for (Gaussian2D spot : spots)
+					value += brightness * spot.getValue(x, y);
+				ra.setPositionAndGet(x, y, 0).setReal(value);
+			}
+		return dataset;
 	}
 
 	public Dataset simulateDataset() {

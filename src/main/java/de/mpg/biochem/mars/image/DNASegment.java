@@ -36,6 +36,7 @@ public class DNASegment implements RealLocalizable {
 	private double x1, y1, x2, y2;
 	private int medianIntensity;
 	private double variance;
+	private double continuity = Double.NaN;
 	public static final String X1 = "X1";
 	public static final String Y1 = "Y1";
 	public static final String X2 = "X2";
@@ -43,6 +44,7 @@ public class DNASegment implements RealLocalizable {
 	public static final String MEDIAN_INTENSITY = "Median_intensity";
 	public static final String INTENSITY_VARIANCE = "Intensity_variance";
 	public static final String LENGTH = "Length";
+	public static final String CONTINUITY = "Continuity";
 
 	public DNASegment(double x1, double y1, double x2, double y2) {
 		this.x1 = x1;
@@ -115,6 +117,19 @@ public class DNASegment implements RealLocalizable {
 
 	public double getVariance() {
 		return variance;
+	}
+
+	/** @see #getContinuity() */
+	public void setContinuity(double continuity) {
+		this.continuity = continuity;
+	}
+
+	/**
+	 * The signal of the weakest part between the ends relative to that at the
+	 * ends, from 0 to 1. NaN if it was not calculated.
+	 */
+	public double getContinuity() {
+		return continuity;
 	}
 
 	//Override from RealLocalizable interface so peaks can be passed to

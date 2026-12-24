@@ -101,9 +101,9 @@ import ij.plugin.frame.RoiManager;
  * <p>
  * The vertical gradient of the image is calculated and a DoG filter is applied.
  * The resulting image is searched for pairs of positive and negative peaks.
- * Vertically aligned pairs within the ranges provided are considered DNA molecules.
- * Thresholds for the intensity and variance in intensity can be applied to filter
- * the DNA molecules located and the ends can be fit with subpixel accuracy.
+ * Vertically aligned pairs within the ranges provided that have signal all the
+ * way between them are considered DNA molecules. The ends are fit with subpixel
+ * accuracy.
  * </p>
  * <p>
  * This command can report the number of molecules, a table with a position list,
@@ -195,56 +195,91 @@ public class DNAFinderCommand extends DynamicCommand implements Command,
 	@Parameter(visibility = ItemVisibility.MESSAGE, style = "groupLabel")
 	private String findGroup = "Find";
 
-	@Parameter(label = "Gaussian Smoothing Sigma", style = "group:Find")
-	private double gaussSigma = 2;
-
-	@Parameter(label = "DoG filter", style = "group:Find")
-	private boolean useDogFilter = true;
-
-	@Parameter(label = "DoG radius", style = "group:Find")
-	private double dogFilterRadius = 2;
-
-	@Parameter(label = "Threshold", style = "group:Find")
-	private double threshold = 50;
-
-	@Parameter(label = "DNA separation (pixels)", style = "group:Find")
-	private int minimumDistance = 6;
-
-	@Parameter(label = "DNA length (pixels)", style = "group:Find")
+	@Parameter(label = "DNA length (pixels)", min = "1", style = "group:Find")
 	private int optimalDNALength = 38;
 
-	@Parameter(label = "DNA end search Y (pixels)", style = "group:Find")
+	@Parameter(label = "Length tolerance (pixels)", min = "0",
+		description = "DNAs can be this much shorter or longer",
+		style = "group:Find")
 	private int yDNAEndSearchRadius = 6;
 
-	@Parameter(label = "DNA end search X (pixels)", style = "group:Find")
-	private int xDNAEndSearchRadius = 5;
+	@Parameter(label = "Threshold (x noise)", min = "0.5", stepSize = "0.5",
+		description = "How clearly the ends have to stand out from the noise in the image. Lower it to find dimmer DNAs.",
+		style = "group:Find")
+	private double noiseThreshold = 5;
 
-	@Parameter(label = "Filter by median intensity", style = "group:Find")
-	private boolean medianIntensityFilter = false;
-
-	@Parameter(label = "Median DNA intensity lower bound", style = "group:Find")
-	private int medianIntensityLowerBound = 0;
-
-	@Parameter(label = "Filter by intensity variance", style = "group:Find")
-	private boolean varianceFilter = false;
-
-	@Parameter(label = "DNA intensity variance upper bound", style = "group:Find")
-	private int varianceUpperBound = 1_000_000;
+	@Parameter(label = "Continuity", min = "0", max = "1", stepSize = "0.05",
+		description = "Signal of the weakest part of a DNA relative to its ends. Raise it to leave out pairs of spots, 0 accepts all pairs.",
+		style = NumberWidget.SLIDER_STYLE + ", group:Find")
+	private double minimumContinuity = 0.5;
 
 	/**
-	 * FITTER SETTINGS
+	 * ADVANCED SETTINGS
 	 */
 	@Parameter(visibility = ItemVisibility.MESSAGE, style = "groupLabel")
-	private String fitGroup = "Fit";
+	private String advancedGroup = "Advanced";
 
-	@Parameter(label = "Fit ends", style = "group:Fit")
+	@Parameter(label = "Maximum tilt (pixels)", min = "0",
+		description = "Largest difference in X between the ends of a DNA",
+		style = "group:Advanced")
+	private int maximumTilt = 3;
+
+	@Parameter(label = "DNA separation (pixels)", min = "1",
+		description = "Smallest distance between the ends of different DNAs",
+		style = "group:Advanced")
+	private int minimumDistance = 6;
+
+	@Parameter(label = "Gaussian Smoothing Sigma", style = "group:Advanced")
+	private double gaussSigma = 2;
+
+	@Parameter(label = "DoG radius", style = "group:Advanced")
+	private double dogFilterRadius = 2;
+
+	@Parameter(label = "Fit radius", min = "1",
+		description = "Size of the region used to fit the ends",
+		style = "group:Advanced")
+	private int fitRadius = 4;
+
+	/**
+	 * SETTINGS OF EARLIER VERSIONS, not in the dialog. Macros and scripts that set
+	 * the threshold in pixel values get the same results as before: only then are
+	 * these settings used, and the continuity is not.
+	 */
+	@Parameter(visibility = ItemVisibility.INVISIBLE, persist = false,
+		required = false)
+	private double threshold = 0;
+
+	@Parameter(visibility = ItemVisibility.INVISIBLE, persist = false,
+		required = false)
+	private boolean useDogFilter = true;
+
+	@Parameter(visibility = ItemVisibility.INVISIBLE, persist = false,
+		required = false)
+	private int xDNAEndSearchRadius = 5;
+
+	@Parameter(visibility = ItemVisibility.INVISIBLE, persist = false,
+		required = false)
+	private boolean medianIntensityFilter = false;
+
+	@Parameter(visibility = ItemVisibility.INVISIBLE, persist = false,
+		required = false)
+	private int medianIntensityLowerBound = 0;
+
+	@Parameter(visibility = ItemVisibility.INVISIBLE, persist = false,
+		required = false)
+	private boolean varianceFilter = false;
+
+	@Parameter(visibility = ItemVisibility.INVISIBLE, persist = false,
+		required = false)
+	private int varianceUpperBound = 1_000_000;
+
+	@Parameter(visibility = ItemVisibility.INVISIBLE, persist = false,
+		required = false)
 	private boolean fit = false;
 
-	@Parameter(label = "2nd order", style = "group:Fit")
+	@Parameter(visibility = ItemVisibility.INVISIBLE, persist = false,
+		required = false)
 	private boolean fitSecondOrder = false;
-
-	@Parameter(label = "Radius", style = "group:Fit")
-	private int fitRadius = 4;
 
 	/**
 	 * OUTPUT SETTINGS
@@ -280,7 +315,8 @@ public class DNAFinderCommand extends DynamicCommand implements Command,
 	private boolean preview = false;
 
 	@Parameter(label = "Label", style = ChoiceWidget.RADIO_BUTTON_VERTICAL_STYLE +
-		", group:Preview", choices = { "Median intensity", "Variance intensity" })
+		", group:Preview", choices = { "Continuity", "Median intensity",
+			"Variance intensity" })
 	private String previewLabelType;
 
 	@Parameter(visibility = ItemVisibility.MESSAGE, style = "group:Preview")
@@ -453,18 +489,27 @@ public class DNAFinderCommand extends DynamicCommand implements Command,
 		dnaFinder.setGaussianSigma(gaussSigma);
 		dnaFinder.setOptimalDNALength(optimalDNALength);
 		dnaFinder.setMinimumDistance(minimumDistance);
-		dnaFinder.setXDNAEndSearchRadius(xDNAEndSearchRadius);
 		dnaFinder.setYDNAEndSearchRadius(yDNAEndSearchRadius);
-		dnaFinder.setUseDogFiler(useDogFilter);
 		dnaFinder.setDogFilterRadius(dogFilterRadius);
-		dnaFinder.setThreshold(threshold);
-		dnaFinder.setFilterByMedianIntensity(medianIntensityFilter);
-		dnaFinder.setMedianIntensityLowerBound(medianIntensityLowerBound);
-		dnaFinder.setFilterByVariance(varianceFilter);
-		dnaFinder.setVarianceUpperBound(varianceUpperBound);
-		dnaFinder.setFit(fit);
-		dnaFinder.setFitSecondOrder(fitSecondOrder);
 		dnaFinder.setFitRadius(fitRadius);
+		if (isEarlierVersion()) {
+			dnaFinder.setThreshold(threshold);
+			dnaFinder.setUseDogFiler(useDogFilter);
+			dnaFinder.setXDNAEndSearchRadius(xDNAEndSearchRadius);
+			dnaFinder.setFilterByMedianIntensity(medianIntensityFilter);
+			dnaFinder.setMedianIntensityLowerBound(medianIntensityLowerBound);
+			dnaFinder.setFilterByVariance(varianceFilter);
+			dnaFinder.setVarianceUpperBound(varianceUpperBound);
+			dnaFinder.setFit(fit);
+			dnaFinder.setFitSecondOrder(fitSecondOrder);
+		}
+		else {
+			dnaFinder.setThresholdInNoiseUnits(true);
+			dnaFinder.setThreshold(noiseThreshold);
+			dnaFinder.setXDNAEndSearchRadius(maximumTilt);
+			dnaFinder.setMinimumContinuity(minimumContinuity);
+			dnaFinder.setFit(true);
+		}
 
 		List<IterableRegion<BoolType>> regionList =
 				new ArrayList<>();
@@ -478,6 +523,11 @@ public class DNAFinderCommand extends DynamicCommand implements Command,
 		}
 
 		return dnaFinder.findDNAs(img, regionList, t, numThreads);
+	}
+
+	/** True if a macro or script uses the settings of earlier versions. */
+	private boolean isEarlierVersion() {
+		return threshold > 0;
 	}
 
 	private void generateDNACountTable() {
@@ -504,7 +554,8 @@ public class DNAFinderCommand extends DynamicCommand implements Command,
 		// build a table with all peaks
 		String title = "DNAs Table - " + dataset.getName();
 		dnaTable = new MarsTable(title, "T", DNASegment.X1, DNASegment.Y1, DNASegment.X2, DNASegment.Y2, DNASegment.LENGTH,
-				DNASegment.MEDIAN_INTENSITY, DNASegment.INTENSITY_VARIANCE);
+				DNASegment.MEDIAN_INTENSITY, DNASegment.INTENSITY_VARIANCE,
+				DNASegment.CONTINUITY);
 
 		int row = 0;
 		for (int t : dnaStack.keySet()) {
@@ -521,6 +572,7 @@ public class DNAFinderCommand extends DynamicCommand implements Command,
 						.getMedianIntensity());
 				dnaTable.setValue(DNASegment.INTENSITY_VARIANCE, row, tDNA
 						.getVariance());
+				dnaTable.setValue(DNASegment.CONTINUITY, row, tDNA.getContinuity());
 				row++;
 			}
 		}
@@ -603,18 +655,7 @@ public class DNAFinderCommand extends DynamicCommand implements Command,
 							Line line = new Line(segment.getX1(), segment.getY1(), segment
 								.getX2(), segment.getY2());
 
-							double value = Double.NaN;
-							if (previewLabelType.equals("Variance intensity")) value = segment
-								.getVariance();
-							else if (previewLabelType.equals("Median intensity")) value =
-								segment.getMedianIntensity();
-
-							if (Double.isNaN(value)) line.setName("");
-							if (value > 1_000_000) line.setName(DoubleRounder.round(value /
-								1_000_000, 2) + " m");
-							else if (value > 1000) line.setName(DoubleRounder.round(value /
-								1000, 2) + " k");
-							else line.setName((int) value + "");
+							line.setName(getPreviewLabel(segment));
 
 							overlay.add(line);
 							if (Thread.currentThread().isInterrupted()) return;
@@ -656,6 +697,17 @@ public class DNAFinderCommand extends DynamicCommand implements Command,
 			}
 			es.shutdownNow();
 		}
+	}
+
+	private String getPreviewLabel(final DNASegment segment) {
+		if (previewLabelType.equals("Continuity")) return String.valueOf(
+			DoubleRounder.round(segment.getContinuity(), 2));
+		final double value = previewLabelType.equals("Variance intensity") ? segment
+			.getVariance() : segment.getMedianIntensity();
+		if (value > 1_000_000) return DoubleRounder.round(value / 1_000_000, 2) +
+			" m";
+		if (value > 1000) return DoubleRounder.round(value / 1000, 2) + " k";
+		return (int) value + "";
 	}
 
 	/** Called when the openWebPage button is pressed. */
@@ -706,30 +758,40 @@ public class DNAFinderCommand extends DynamicCommand implements Command,
 		builder.addParameter("Channel", channel);
 		builder.addParameter("Gaussian smoothing sigma", String.valueOf(
 			this.gaussSigma));
-		builder.addParameter("DoG filter", String.valueOf(useDogFilter));
 		builder.addParameter("DoG radius", String.valueOf(dogFilterRadius));
-		builder.addParameter("Threshold", String.valueOf(threshold));
 		builder.addParameter("Minimum distance", String.valueOf(minimumDistance));
 		builder.addParameter("Optimal DNA length", String.valueOf(
 			optimalDNALength));
 		builder.addParameter("DNA end search radius Y", String.valueOf(
 			yDNAEndSearchRadius));
-		builder.addParameter("DNA end search radius X", String.valueOf(
-			xDNAEndSearchRadius));
-		builder.addParameter("Filter by median intensity", String.valueOf(
-			medianIntensityFilter));
-		builder.addParameter("Median intensity lower bound", String.valueOf(
-			medianIntensityLowerBound));
-		builder.addParameter("Filter by variance", String.valueOf(varianceFilter));
-		builder.addParameter("Intensity variance upper bound", String.valueOf(
-			varianceUpperBound));
+		builder.addParameter("Fit radius", String.valueOf(fitRadius));
+		if (isEarlierVersion()) {
+			builder.addParameter("DoG filter", String.valueOf(useDogFilter));
+			builder.addParameter("Threshold", String.valueOf(threshold));
+			builder.addParameter("DNA end search radius X", String.valueOf(
+				xDNAEndSearchRadius));
+			builder.addParameter("Filter by median intensity", String.valueOf(
+				medianIntensityFilter));
+			builder.addParameter("Median intensity lower bound", String.valueOf(
+				medianIntensityLowerBound));
+			builder.addParameter("Filter by variance", String.valueOf(
+				varianceFilter));
+			builder.addParameter("Intensity variance upper bound", String.valueOf(
+				varianceUpperBound));
+			builder.addParameter("Fit peaks", String.valueOf(fit));
+			builder.addParameter("Fit 2nd order", String.valueOf(fitSecondOrder));
+		}
+		else {
+			builder.addParameter("Threshold (x noise)", String.valueOf(
+				noiseThreshold));
+			builder.addParameter("Minimum continuity", String.valueOf(
+				minimumContinuity));
+			builder.addParameter("Maximum tilt", String.valueOf(maximumTilt));
+		}
 		builder.addParameter("Generate peak table", String.valueOf(
 			generateDNATable));
 		builder.addParameter("Add to ROI Manager", String.valueOf(addToRoiManger));
 		builder.addParameter("Process all frames", String.valueOf(allFrames));
-		builder.addParameter("Fit peaks", String.valueOf(fit));
-		builder.addParameter("Fit radius", String.valueOf(fitRadius));
-		builder.addParameter("Fit 2nd order", String.valueOf(fitSecondOrder));
 		builder.addParameter("Thread count", nThreads);
 	}
 
@@ -798,6 +860,38 @@ public class DNAFinderCommand extends DynamicCommand implements Command,
 		this.dogFilterRadius = dogFilterRadius;
 	}
 
+	/** Threshold for the ends as a multiple of the noise in the image. */
+	public void setNoiseThreshold(double noiseThreshold) {
+		this.noiseThreshold = noiseThreshold;
+	}
+
+	public double getNoiseThreshold() {
+		return noiseThreshold;
+	}
+
+	/** From 0 to 1. Not used if {@link #setThreshold(double)} is set. */
+	public void setMinimumContinuity(double minimumContinuity) {
+		this.minimumContinuity = minimumContinuity;
+	}
+
+	public double getMinimumContinuity() {
+		return minimumContinuity;
+	}
+
+	/** Not used if {@link #setThreshold(double)} is set. */
+	public void setMaximumTilt(int maximumTilt) {
+		this.maximumTilt = maximumTilt;
+	}
+
+	public int getMaximumTilt() {
+		return maximumTilt;
+	}
+
+	/**
+	 * Threshold for the ends in pixel values. If this is set, DNAs are found as in
+	 * earlier versions: linked by distance, with the filters for the intensity and
+	 * without a minimum continuity.
+	 */
 	public void setThreshold(double threshold) {
 		this.threshold = threshold;
 	}

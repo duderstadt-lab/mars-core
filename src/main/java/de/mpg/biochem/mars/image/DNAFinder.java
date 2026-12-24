@@ -30,15 +30,24 @@
 package de.mpg.biochem.mars.image;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Set;
 
 import net.imagej.ops.OpService;
 import net.imglib2.Cursor;
 import net.imglib2.Interval;
+import net.imglib2.IterableInterval;
 import net.imglib2.KDTree;
 import net.imglib2.RandomAccess;
 import net.imglib2.RandomAccessibleInterval;
+import net.imglib2.RealRandomAccess;
 import net.imglib2.img.Img;
+import net.imglib2.img.array.ArrayImgs;
+import net.imglib2.interpolation.randomaccess.NLinearInterpolatorFactory;
 import net.imglib2.neighborsearch.RadiusNeighborSearchOnKDTree;
 import net.imglib2.roi.IterableRegion;
 import net.imglib2.roi.Regions;
@@ -56,6 +65,9 @@ import de.mpg.biochem.mars.table.MarsTable;
 
 public class DNAFinder<T extends RealType<T> & NativeType<T>> {
 
+	// How much the length and tilt count when several DNAs could share an end.
+	private static final double LENGTH_WEIGHT = 0.3;
+
 	private final OpService opService;
 	private boolean useDogFilter = true;
 	private double dogFilterRadius = 1.8;
@@ -72,6 +84,8 @@ public class DNAFinder<T extends RealType<T> & NativeType<T>> {
 	private int medianIntensityLowerBound = 0;
 	private boolean varianceFilter = false;
 	private int varianceUpperBound = 1_000_000;
+	private boolean thresholdInNoiseUnits = false;
+	private double minimumContinuity = 0;
 
 	public DNAFinder(OpService opService) {
 		this.opService = opService;
@@ -103,294 +117,362 @@ public class DNAFinder<T extends RealType<T> & NativeType<T>> {
 	public List<DNASegment> findDNAs(RandomAccessibleInterval<T> img,
 		List<IterableRegion<BoolType>> iterableRegions, int theT, int numThreads)
 	{
-		List<DNASegment> DNASegments = new ArrayList<>();
-
-		Img<DoubleType> input = opService.convert().float64(Views.iterable(img));
-		Img<DoubleType> gradImage = opService.create().img(input, new DoubleType());
-		int[] derivatives = { 0, 1 };
-		double[] sigma = { gaussSigma, gaussSigma };
-
-		opService.filter().derivativeGauss(gradImage, input, derivatives, sigma);
-
-		RandomAccessibleInterval<FloatType> filteredImg = null;
-		if (useDogFilter) filteredImg = MarsImageUtils.dogFilter(gradImage,
-			dogFilterRadius, numThreads);
-
-		Img<DoubleType> secondOrderImage = null;
-		double median = 0;
-		if (fitSecondOrder) {
-			secondOrderImage = opService.create().img(input, new DoubleType());
-
-			int[] secondDerivatives = { 0, 2 };
-			double[] sigma2 = { 1, 1 };
-
-			opService.filter().derivativeGauss(secondOrderImage, input,
-				secondDerivatives, sigma2);
-
-			median = opService.stats().median(secondOrderImage).getRealDouble();
-
-			// Remove positive peaks in preparation for fitting negative peaks.
-			Cursor<DoubleType> cursor2 = secondOrderImage.cursor();
-			while (cursor2.hasNext()) {
-				cursor2.fwd();
-				if (cursor2.get().getRealDouble() > median) cursor2.get().set(median);
-			}
-		}
-
-		for (IterableRegion<BoolType> iterableRegion : iterableRegions) {
-			List<Peak> topPeaks;
-			List<Peak> bottomPeaks;
-
+		final Images images = new Images(img, numThreads);
+		final List<DNASegment> segments = new ArrayList<>();
+		for (IterableRegion<BoolType> region : iterableRegions) {
+			final List<Peak> topPeaks, bottomPeaks;
 			if (useDogFilter) {
-				topPeaks = MarsImageUtils.findPeaks(Regions.sample(
-					iterableRegion, filteredImg), theT, threshold, minimumDistance,
-					false);
-				bottomPeaks = MarsImageUtils.findPeaks(Regions.sample(
-					iterableRegion, filteredImg), theT, threshold, minimumDistance, true);
+				topPeaks = MarsImageUtils.findPeaks(Regions.sample(region,
+					images.filtered), theT, images.threshold, minimumDistance, false);
+				bottomPeaks = MarsImageUtils.findPeaks(Regions.sample(region,
+					images.filtered), theT, images.threshold, minimumDistance, true);
 			}
 			else {
-				topPeaks = MarsImageUtils.findPeaks(gradImage, Regions.sample(
-					iterableRegion, img), theT, threshold, minimumDistance, false);
-				bottomPeaks = MarsImageUtils.findPeaks(gradImage, Regions.sample(
-					iterableRegion, img), theT, threshold, minimumDistance, true);
+				topPeaks = MarsImageUtils.findPeaks(images.gradient, Regions.sample(
+					region, img), theT, images.threshold, minimumDistance, false);
+				bottomPeaks = MarsImageUtils.findPeaks(images.gradient, Regions.sample(
+					region, img), theT, images.threshold, minimumDistance, true);
 			}
-
-			if (!topPeaks.isEmpty() && !bottomPeaks.isEmpty()) {
-
-				if (fit) {
-					topPeaks = MarsImageUtils.fitPeaks(gradImage, gradImage, topPeaks,
-						fitRadius, dogFilterRadius, false, 0);
-
-					bottomPeaks = MarsImageUtils.fitPeaks(gradImage, gradImage,
-						bottomPeaks, fitRadius, dogFilterRadius, true, 0);
-				}
-
-				if (!topPeaks.isEmpty() && !bottomPeaks.isEmpty()) {
-					// make sure they are all valid
-					// then we can remove them as we go.
-					for (Peak bottomPeak : bottomPeaks) bottomPeak.setValid(true);
-
-					KDTree<Peak> bottomPeakTree = new KDTree<>(bottomPeaks,
-							bottomPeaks);
-					RadiusNeighborSearchOnKDTree<Peak> radiusSearch =
-							new RadiusNeighborSearchOnKDTree<>(bottomPeakTree);
-
-					// RandomAccessibleInterval<T> view = Views.interval(img, interval);
-					RandomAccess<T> ra = Views.extendMirrorSingle(img).randomAccess();
-
-					for (Peak p : topPeaks) {
-						double xTOP = p.getDoublePosition(0);
-						double yTOP = p.getDoublePosition(1);
-
-						radiusSearch.search(new Peak(xTOP, yTOP + optimalDNALength, 0, 0, 0,
-							0), yDNAEndSearchRadius, true);
-						if (radiusSearch.numNeighbors() > 0) {
-							Peak bottomEdge = radiusSearch.getSampler(0).get();
-
-							double xDiff = Math.abs(bottomEdge.getDoublePosition(0) - p
-								.getDoublePosition(0));
-							if (xDiff < xDNAEndSearchRadius && bottomEdge.isValid()) {
-								DNASegment segment = new DNASegment(xTOP, yTOP, bottomEdge
-									.getDoublePosition(0), bottomEdge.getDoublePosition(1));
-
-								calcSegmentProperties(ra, segment);
-
-								boolean pass = !varianceFilter || !(varianceUpperBound < segment
-										.getVariance());
-
-								// Check if the segment passes through filters
-
-								if (medianIntensityFilter && medianIntensityLowerBound > segment
-									.getMedianIntensity()) pass = false;
-
-								if (pass) {
-
-									if (fit && fitSecondOrder) {
-
-										List<Peak> top = new ArrayList<>();
-										top.add(new Peak(segment.getX1(), segment.getY1() + 1));
-										top = MarsImageUtils.fitPeaks(secondOrderImage,
-											secondOrderImage, top, fitRadius, dogFilterRadius, median,
-											true);
-
-										List<Peak> bottom = new ArrayList<>();
-										bottom.add(new Peak(segment.getX2(), segment.getY2() - 1));
-										bottom = MarsImageUtils.fitPeaks(secondOrderImage,
-											secondOrderImage, bottom, fitRadius, dogFilterRadius,
-											median, true);
-
-										if (top.size() > 0 && distance(top.get(0).getX(), top.get(0)
-											.getY(), segment.getX1() + 1, segment.getY1() +
-												1) < fitRadius)
-										{
-											segment.setX1(top.get(0).getX());
-											segment.setY1(top.get(0).getY());
-										}
-
-										if (bottom.size() > 0 && distance(bottom.get(0).getX(),
-											bottom.get(0).getY(), segment.getX2() - 1, segment
-												.getY2() - 1) < fitRadius)
-										{
-											segment.setX2(bottom.get(0).getX());
-											segment.setY2(bottom.get(0).getY());
-										}
-									}
-
-									DNASegments.add(segment);
-									bottomEdge.setValid(false);
-								}
-							}
-						}
-					}
-				}
-			}
+			segments.addAll(findDNAs(images, topPeaks, bottomPeaks));
 		}
-
-		return DNASegments;
+		return segments;
 	}
-	
+
 	@SuppressWarnings("unused")
 	public List<DNASegment> findDNAs(RandomAccessibleInterval<T> img,
 									 Interval interval, int theT, int numThreads)
 	{
-		List<DNASegment> DNASegments = new ArrayList<>();
+		final Images images = new Images(img, numThreads);
+		final List<Peak> topPeaks, bottomPeaks;
+		if (useDogFilter) {
+			topPeaks = MarsImageUtils.findPeaks(images.filtered, interval, theT,
+				images.threshold, minimumDistance, false);
+			bottomPeaks = MarsImageUtils.findPeaks(images.filtered, interval, theT,
+				images.threshold, minimumDistance, true);
+		}
+		else {
+			topPeaks = MarsImageUtils.findPeaks(images.gradient, interval, theT,
+				images.threshold, minimumDistance, false);
+			bottomPeaks = MarsImageUtils.findPeaks(images.gradient, interval, theT,
+				images.threshold, minimumDistance, true);
+		}
+		return findDNAs(images, topPeaks, bottomPeaks);
+	}
 
-		Img<DoubleType> input = opService.convert().float64(Views.iterable(img));
-		Img<DoubleType> gradImage = opService.create().img(input, new DoubleType());
-		int[] derivatives = { 0, 1 };
-		double[] sigma = { gaussSigma, gaussSigma };
+	/** The image and those calculated from it. */
+	private final class Images {
 
-		opService.filter().derivativeGauss(gradImage, input, derivatives, sigma);
-
-		RandomAccessibleInterval<FloatType> filteredImg = null;
-		if (useDogFilter) filteredImg = MarsImageUtils.dogFilter(gradImage,
-			dogFilterRadius, numThreads);
-
-		Img<DoubleType> secondOrderImage = null;
+		final RandomAccessibleInterval<T> img;
+		final Img<DoubleType> gradient;
+		// Null without the DoG filter.
+		final RandomAccessibleInterval<FloatType> filtered;
+		// Null unless the ends are fit in it.
+		Img<DoubleType> secondOrder = null;
 		double median = 0;
-		if (fitSecondOrder) {
-			secondOrderImage = opService.create().img(input, new DoubleType());
+		// For peaks in the filtered image, or else in the gradient.
+		final double threshold;
+		// Standard deviation of the noise of single pixels in the image.
+		final double noise;
+
+		Images(final RandomAccessibleInterval<T> img, final int numThreads) {
+			this.img = img;
+			final Img<DoubleType> input = opService.convert().float64(Views.iterable(
+				img));
+			gradient = calcGradient(input);
+			filtered = useDogFilter ? MarsImageUtils.dogFilter(gradient,
+				dogFilterRadius, numThreads) : null;
+			noise = calcNoise(input);
+			threshold = thresholdInNoiseUnits ? DNAFinder.this.threshold * noise *
+				calcNoiseGain() : DNAFinder.this.threshold;
+
+			if (!fitSecondOrder) return;
+			secondOrder = opService.create().img(input, new DoubleType());
 
 			int[] secondDerivatives = { 0, 2 };
 			double[] sigma2 = { 1, 1 };
 
-			opService.filter().derivativeGauss(secondOrderImage, input,
+			opService.filter().derivativeGauss(secondOrder, input,
 				secondDerivatives, sigma2);
 
-			median = opService.stats().median(secondOrderImage).getRealDouble();
+			median = opService.stats().median(secondOrder).getRealDouble();
 
 			// Remove positive peaks in preparation for fitting negative peaks.
-			Cursor<DoubleType> cursor2 = secondOrderImage.cursor();
+			Cursor<DoubleType> cursor2 = secondOrder.cursor();
 			while (cursor2.hasNext()) {
 				cursor2.fwd();
 				if (cursor2.get().getRealDouble() > median) cursor2.get().set(median);
 			}
 		}
+	}
 
-		List<Peak> topPeaks;
-		List<Peak> bottomPeaks;
+	private Img<DoubleType> calcGradient(final Img<DoubleType> input) {
+		final Img<DoubleType> gradient = opService.create().img(input,
+			new DoubleType());
+		int[] derivatives = { 0, 1 };
+		double[] sigma = { gaussSigma, gaussSigma };
+		opService.filter().derivativeGauss(gradient, input, derivatives, sigma);
+		return gradient;
+	}
 
-		if (useDogFilter) {
-			topPeaks = MarsImageUtils.findPeaks(filteredImg, interval, theT, threshold, minimumDistance,
-				false);
-			bottomPeaks = MarsImageUtils.findPeaks(filteredImg, interval, theT, threshold, minimumDistance, true);
+	/**
+	 * How much of the noise of single pixels is left in the image that is searched
+	 * for peaks. Measuring the noise there does not work, because it can't be told
+	 * from the DNAs if there are many.
+	 */
+	private double calcNoiseGain() {
+		// What becomes of a single pixel.
+		final int center = Math.max(16, (int) Math.ceil(6 * (gaussSigma +
+			dogFilterRadius)));
+		final Img<DoubleType> pixel = ArrayImgs.doubles(2 * center + 1, 2 * center +
+			1);
+		pixel.randomAccess().setPositionAndGet(center, center).set(1);
+		final Img<DoubleType> gradient = calcGradient(pixel);
+		final RandomAccessibleInterval<? extends RealType<?>> result = useDogFilter
+			? MarsImageUtils.dogFilter(gradient, dogFilterRadius, 1) : gradient;
+		double sum = 0;
+		for (RealType<?> value : Views.flatIterable(result))
+			sum += value.getRealDouble() * value.getRealDouble();
+		return Math.sqrt(sum);
+	}
+
+	/** Standard deviation of the noise of single pixels. */
+	private static double calcNoise(final Img<DoubleType> img) {
+		if (img.dimension(1) < 2) return 0;
+		// From the differences between rows, which hardly depend on structures.
+		final IterableInterval<DoubleType> pixels = Views.flatIterable(Views
+			.interval(img, new long[] { img.min(0), img.min(1) }, new long[] { img
+				.max(0), img.max(1) - 1 }));
+		// Enough for a good estimate. Odd, to use all columns of images with an even
+		// width.
+		final long step = pixels.size() / 600_000 * 2 + 1;
+		final double[] values = new double[(int) (pixels.size() / step + 1)];
+		int n = 0;
+		long i = 0;
+		final Cursor<DoubleType> cursor = pixels.localizingCursor();
+		final RandomAccess<DoubleType> next = img.randomAccess();
+		while (cursor.hasNext()) {
+			final double value = cursor.next().get();
+			if (i++ % step != 0) continue;
+			next.setPosition(cursor);
+			next.fwd(1);
+			final double difference = Math.abs(next.get().get() - value);
+			// Exactly zero where images are filled up, for example after alignment.
+			if (difference > 0) values[n++] = difference;
 		}
-		else {
-			topPeaks = MarsImageUtils.findPeaks(gradImage, interval, theT, threshold, minimumDistance, false);
-			bottomPeaks = MarsImageUtils.findPeaks(gradImage, interval, theT, threshold, minimumDistance, true);
+		if (n == 0) return 0;
+		Arrays.sort(values, 0, n);
+		// The median ignores the few large differences at structures.
+		return 1.4826 * values[n / 2] / Math.sqrt(2);
+	}
+
+	/** Links the ends to DNAs. */
+	private List<DNASegment> findDNAs(final Images images, List<Peak> topPeaks,
+		List<Peak> bottomPeaks)
+	{
+		if (topPeaks.isEmpty() || bottomPeaks.isEmpty()) return new ArrayList<>();
+
+		if (fit) {
+			topPeaks = MarsImageUtils.fitPeaks(images.gradient, images.gradient,
+				topPeaks, fitRadius, dogFilterRadius, false, 0);
+			bottomPeaks = MarsImageUtils.fitPeaks(images.gradient, images.gradient,
+				bottomPeaks, fitRadius, dogFilterRadius, true, 0);
+			if (topPeaks.isEmpty() || bottomPeaks.isEmpty())
+				return new ArrayList<>();
 		}
+		// make sure they are all valid
+		// then we can remove them as we go.
+		for (Peak bottomPeak : bottomPeaks) bottomPeak.setValid(true);
 
-		if (!topPeaks.isEmpty() && !bottomPeaks.isEmpty()) {
+		final List<DNASegment> segments = minimumContinuity > 0 ? linkContinuous(
+			images, topPeaks, bottomPeaks) : linkNearest(images, topPeaks,
+				bottomPeaks);
+		if (fit && fitSecondOrder) for (DNASegment segment : segments)
+			fitSecondOrder(images, segment);
+		return segments;
+	}
 
-			if (fit) {
-				topPeaks = MarsImageUtils.fitPeaks(gradImage, gradImage, topPeaks,
-					fitRadius, dogFilterRadius, false, 0);
+	/** Links each top end to the bottom end nearest to the expected position. */
+	private List<DNASegment> linkNearest(final Images images,
+		final List<Peak> topPeaks, final List<Peak> bottomPeaks)
+	{
+		final List<DNASegment> segments = new ArrayList<>();
+		final RadiusNeighborSearchOnKDTree<Peak> radiusSearch =
+				new RadiusNeighborSearchOnKDTree<>(new KDTree<>(bottomPeaks,
+						bottomPeaks));
+		final RandomAccess<T> ra = Views.extendMirrorSingle(images.img)
+			.randomAccess();
+		for (Peak p : topPeaks) {
+			radiusSearch.search(new Peak(p.getX(), p.getY() + optimalDNALength, 0, 0,
+				0, 0), yDNAEndSearchRadius, true);
+			if (radiusSearch.numNeighbors() == 0) continue;
+			final Peak bottomEdge = radiusSearch.getSampler(0).get();
+			if (Math.abs(bottomEdge.getX() - p.getX()) >= xDNAEndSearchRadius ||
+				!bottomEdge.isValid()) continue;
+			final DNASegment segment = new DNASegment(p.getX(), p.getY(), bottomEdge
+				.getX(), bottomEdge.getY());
+			calcSegmentProperties(ra, segment);
+			segment.setContinuity(calcContinuity(images, segment));
+			if (!passesFilters(segment)) continue;
+			segments.add(segment);
+			bottomEdge.setValid(false);
+		}
+		return segments;
+	}
 
-				bottomPeaks = MarsImageUtils.fitPeaks(gradImage, gradImage,
-					bottomPeaks, fitRadius, dogFilterRadius, true, 0);
+	/**
+	 * Links ends that have signal all the way between them, the best ones first.
+	 * Each end is used once.
+	 */
+	private List<DNASegment> linkContinuous(final Images images,
+		final List<Peak> topPeaks, final List<Peak> bottomPeaks)
+	{
+		final RadiusNeighborSearchOnKDTree<Peak> radiusSearch =
+			new RadiusNeighborSearchOnKDTree<>(new KDTree<>(bottomPeaks,
+				bottomPeaks));
+		final double radius = Math.hypot(xDNAEndSearchRadius, yDNAEndSearchRadius);
+		final List<Link> links = new ArrayList<>();
+		for (Peak top : topPeaks) {
+			radiusSearch.search(new Peak(top.getX(), top.getY() + optimalDNALength, 0,
+				0, 0, 0), radius, false);
+			for (int i = 0; i < radiusSearch.numNeighbors(); i++) {
+				final Peak bottom = radiusSearch.getSampler(i).get();
+				if (Math.abs(bottom.getX() - top.getX()) > xDNAEndSearchRadius || Math
+					.abs(bottom.getY() - top.getY() -
+						optimalDNALength) > yDNAEndSearchRadius) continue;
+				final DNASegment segment = new DNASegment(top.getX(), top.getY(), bottom
+					.getX(), bottom.getY());
+				segment.setContinuity(calcContinuity(images, segment));
+				if (segment.getContinuity() >= minimumContinuity) links.add(new Link(
+					top, bottom, segment, segment.getContinuity() - LENGTH_WEIGHT *
+						radiusSearch.getDistance(i) / Math.max(radius, 1)));
 			}
+		}
+		links.sort(Comparator.comparingDouble((Link link) -> link.score)
+			.reversed());
 
-			if (!topPeaks.isEmpty() && !bottomPeaks.isEmpty()) {
-				// make sure they are all valid
-				// then we can remove them as we go.
-				for (Peak bottomPeak : bottomPeaks) bottomPeak.setValid(true);
+		final List<DNASegment> segments = new ArrayList<>();
+		final Set<Peak> used = Collections.newSetFromMap(new IdentityHashMap<>());
+		final RandomAccess<T> ra = Views.extendMirrorSingle(images.img)
+			.randomAccess();
+		for (Link link : links) {
+			if (used.contains(link.top) || used.contains(link.bottom)) continue;
+			calcSegmentProperties(ra, link.segment);
+			if (!passesFilters(link.segment)) continue;
+			used.add(link.top);
+			used.add(link.bottom);
+			segments.add(link.segment);
+		}
+		return segments;
+	}
 
-				KDTree<Peak> bottomPeakTree = new KDTree<>(bottomPeaks,
-						bottomPeaks);
-				RadiusNeighborSearchOnKDTree<Peak> radiusSearch =
-						new RadiusNeighborSearchOnKDTree<>(bottomPeakTree);
+	/** Two ends that may belong to the same DNA. */
+	private static final class Link {
 
-				// RandomAccessibleInterval<T> view = Views.interval(img, interval);
-				RandomAccess<T> ra = Views.extendMirrorSingle(img).randomAccess();
+		final Peak top, bottom;
+		final DNASegment segment;
+		// Higher is better.
+		final double score;
 
-				for (Peak p : topPeaks) {
-					double xTOP = p.getDoublePosition(0);
-					double yTOP = p.getDoublePosition(1);
+		Link(final Peak top, final Peak bottom, final DNASegment segment,
+			final double score)
+		{
+			this.top = top;
+			this.bottom = bottom;
+			this.segment = segment;
+			this.score = score;
+		}
+	}
 
-					radiusSearch.search(new Peak(xTOP, yTOP + optimalDNALength, 0, 0, 0,
-						0), yDNAEndSearchRadius, true);
-					if (radiusSearch.numNeighbors() > 0) {
-						Peak bottomEdge = radiusSearch.getSampler(0).get();
+	private boolean passesFilters(final DNASegment segment) {
+		if (varianceFilter && varianceUpperBound < segment.getVariance())
+			return false;
+		return !medianIntensityFilter || medianIntensityLowerBound <= segment
+			.getMedianIntensity();
+	}
 
-						double xDiff = Math.abs(bottomEdge.getDoublePosition(0) - p
-							.getDoublePosition(0));
-						if (xDiff < xDNAEndSearchRadius && bottomEdge.isValid()) {
-							DNASegment segment = new DNASegment(xTOP, yTOP, bottomEdge
-								.getDoublePosition(0), bottomEdge.getDoublePosition(1));
+	/**
+	 * Tells a DNA from two spots: the signal of the weakest part between the ends
+	 * relative to the signal at the ends, with the background on both sides
+	 * subtracted. Does not depend on the brightness.
+	 *
+	 * @return from 0, for a gap, to 1, if it is nowhere weaker than at the ends.
+	 */
+	private double calcContinuity(final Images images,
+		final DNASegment segment)
+	{
+		final RealRandomAccess<T> ra = Views.interpolate(Views.extendMirrorSingle(
+			images.img), new NLinearInterpolatorFactory<>()).realRandomAccess();
+		final double x1 = segment.getX1(), y1 = segment.getY1();
+		final int n = (int) Math.round(segment.getY2() - y1) + 1;
+		if (n < 8) return 0;
+		final double dx = (segment.getX2() - x1) / (n - 1);
+		final double dy = (segment.getY2() - y1) / (n - 1);
+		// Far enough from the line to miss its blurred signal.
+		final double side = Math.max(3, 2.5 * gaussSigma);
 
-							calcSegmentProperties(ra, segment);
+		final double[] signal = new double[n];
+		for (int i = 0; i < n; i++) {
+			final double x = x1 + i * dx, y = y1 + i * dy;
+			final double line = (value(ra, x - 1, y) + value(ra, x, y) + value(ra, x +
+				1, y)) / 3;
+			final double left = (value(ra, x - side, y) + value(ra, x - side - 1,
+				y)) / 2;
+			final double right = (value(ra, x + side, y) + value(ra, x + side + 1,
+				y)) / 2;
+			// There may be another DNA on one side.
+			signal[i] = line - Math.min(left, right);
+		}
+		final double[] smooth = new double[n];
+		for (int i = 1; i < n - 1; i++)
+			smooth[i] = (signal[i - 1] + signal[i] + signal[i + 1]) / 3;
 
-							boolean pass = !varianceFilter || !(varianceUpperBound < segment
-									.getVariance());
+		// The weaker end, as there can be something bright at the other one.
+		final double ends = Math.min(smooth[1] + smooth[2] + smooth[3], smooth[n -
+			2] + smooth[n - 3] + smooth[n - 4]) / 3;
+		if (ends <= images.noise) return 0;
 
-							// Check if the segment passes through filters
+		// Without the blurred signal of spots at the ends.
+		final int margin = Math.min((int) Math.round(side), n / 4);
+		final double[] body = Arrays.copyOfRange(smooth, margin, n - margin);
+		Arrays.sort(body);
+		final int weakest = Math.max(1, body.length / 5);
+		final double weak = Arrays.stream(body, 0, weakest).average().orElse(0);
+		return Math.max(0, Math.min(1, weak / ends));
+	}
 
-							if (medianIntensityFilter && medianIntensityLowerBound > segment
-								.getMedianIntensity()) pass = false;
+	private static <R extends RealType<R>> double value(
+		final RealRandomAccess<R> ra, final double x, final double y)
+	{
+		ra.setPosition(x, 0);
+		ra.setPosition(y, 1);
+		return ra.get().getRealDouble();
+	}
 
-							if (pass) {
+	/** Moves the ends to those of the second derivative, if they are close. */
+	private void fitSecondOrder(final Images images, final DNASegment segment) {
+		List<Peak> top = new ArrayList<>();
+		top.add(new Peak(segment.getX1(), segment.getY1() + 1));
+		top = MarsImageUtils.fitPeaks(images.secondOrder, images.secondOrder, top,
+			fitRadius, dogFilterRadius, images.median, true);
 
-								if (fit && fitSecondOrder) {
+		List<Peak> bottom = new ArrayList<>();
+		bottom.add(new Peak(segment.getX2(), segment.getY2() - 1));
+		bottom = MarsImageUtils.fitPeaks(images.secondOrder, images.secondOrder,
+			bottom, fitRadius, dogFilterRadius, images.median, true);
 
-									List<Peak> top = new ArrayList<>();
-									top.add(new Peak(segment.getX1(), segment.getY1() + 1));
-									top = MarsImageUtils.fitPeaks(secondOrderImage,
-										secondOrderImage, top, fitRadius, dogFilterRadius, median,
-										true);
-
-									List<Peak> bottom = new ArrayList<>();
-									bottom.add(new Peak(segment.getX2(), segment.getY2() - 1));
-									bottom = MarsImageUtils.fitPeaks(secondOrderImage,
-										secondOrderImage, bottom, fitRadius, dogFilterRadius,
-										median, true);
-
-									if (top.size() > 0 && distance(top.get(0).getX(), top.get(0)
-										.getY(), segment.getX1() + 1, segment.getY1() +
-											1) < fitRadius)
-									{
-										segment.setX1(top.get(0).getX());
-										segment.setY1(top.get(0).getY());
-									}
-
-									if (bottom.size() > 0 && distance(bottom.get(0).getX(),
-										bottom.get(0).getY(), segment.getX2() - 1, segment
-											.getY2() - 1) < fitRadius)
-									{
-										segment.setX2(bottom.get(0).getX());
-										segment.setY2(bottom.get(0).getY());
-									}
-								}
-
-								DNASegments.add(segment);
-								bottomEdge.setValid(false);
-							}
-						}
-					}
-				}
-			}
+		if (top.size() > 0 && distance(top.get(0).getX(), top.get(0).getY(), segment
+			.getX1() + 1, segment.getY1() + 1) < fitRadius)
+		{
+			segment.setX1(top.get(0).getX());
+			segment.setY1(top.get(0).getY());
 		}
 
-		return DNASegments;
+		if (bottom.size() > 0 && distance(bottom.get(0).getX(), bottom.get(0)
+			.getY(), segment.getX2() - 1, segment.getY2() - 1) < fitRadius)
+		{
+			segment.setX2(bottom.get(0).getX());
+			segment.setY2(bottom.get(0).getY());
+		}
 	}
 
 	private static double distance(double x1, double y1, double x2, double y2) {
@@ -451,6 +533,33 @@ public class DNAFinder<T extends RealType<T> & NativeType<T>> {
 
 	public double getThreshold() {
 		return threshold;
+	}
+
+	/**
+	 * True to give the threshold as a multiple of the noise the image has where
+	 * it is searched for the ends,
+	 * so that the same one can be used for images of different brightness.
+	 */
+	public void setThresholdInNoiseUnits(boolean thresholdInNoiseUnits) {
+		this.thresholdInNoiseUnits = thresholdInNoiseUnits;
+	}
+
+	public boolean isThresholdInNoiseUnits() {
+		return thresholdInNoiseUnits;
+	}
+
+	/**
+	 * Only finds DNAs that have signal all the way between their ends, from 0 for
+	 * a gap to 1 for no part weaker than the ends. 0.5 is a good value to tell
+	 * DNAs from two spots. If this is set, the best of all possible DNAs that share
+	 * an end is used. With 0, the default, ends are linked by distance alone.
+	 */
+	public void setMinimumContinuity(double minimumContinuity) {
+		this.minimumContinuity = minimumContinuity;
+	}
+
+	public double getMinimumContinuity() {
+		return minimumContinuity;
 	}
 
 	public void setMinimumDistance(int minimumDistance) {
