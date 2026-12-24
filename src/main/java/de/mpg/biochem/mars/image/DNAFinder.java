@@ -45,6 +45,7 @@ import net.imglib2.KDTree;
 import net.imglib2.RandomAccess;
 import net.imglib2.RandomAccessibleInterval;
 import net.imglib2.RealRandomAccess;
+import net.imglib2.algorithm.gauss3.Gauss3;
 import net.imglib2.img.Img;
 import net.imglib2.img.array.ArrayImgs;
 import net.imglib2.interpolation.randomaccess.NLinearInterpolatorFactory;
@@ -86,6 +87,9 @@ public class DNAFinder<T extends RealType<T> & NativeType<T>> {
 	private int varianceUpperBound = 1_000_000;
 	private boolean thresholdInNoiseUnits = false;
 	private double minimumContinuity = 0;
+	private double angle = 90;
+	// The direction from the first end, called top, to the second, called bottom.
+	private double directionX = 0, directionY = 1;
 
 	public DNAFinder(OpService opService) {
 		this.opService = opService;
@@ -185,7 +189,7 @@ public class DNAFinder<T extends RealType<T> & NativeType<T>> {
 			threshold = thresholdInNoiseUnits ? DNAFinder.this.threshold * noise *
 				calcNoiseGain() : DNAFinder.this.threshold;
 
-			if (!fitSecondOrder) return;
+			if (!fitSecondOrder || !isVertical()) return;
 			secondOrder = opService.create().img(input, new DoubleType());
 
 			int[] secondDerivatives = { 0, 2 };
@@ -205,13 +209,44 @@ public class DNAFinder<T extends RealType<T> & NativeType<T>> {
 		}
 	}
 
+	/** The derivative in the direction of the DNAs, positive at their top ends. */
 	private Img<DoubleType> calcGradient(final Img<DoubleType> input) {
 		final Img<DoubleType> gradient = opService.create().img(input,
 			new DoubleType());
-		int[] derivatives = { 0, 1 };
-		double[] sigma = { gaussSigma, gaussSigma };
-		opService.filter().derivativeGauss(gradient, input, derivatives, sigma);
+		if (isVertical()) {
+			int[] derivatives = { 0, 1 };
+			double[] sigma = { gaussSigma, gaussSigma };
+			opService.filter().derivativeGauss(gradient, input, derivatives, sigma);
+			return gradient;
+		}
+		// The filter above smooths less to the side than along the derivative. Those
+		// in X and Y can only be combined to one in another direction if the
+		// smoothing is the same in all directions.
+		final Img<DoubleType> smooth = opService.create().img(input,
+			new DoubleType());
+		Gauss3.gauss(gaussSigma, Views.extendMirrorSingle(input), smooth);
+		final RandomAccess<DoubleType> ra = Views.extendMirrorSingle(smooth)
+			.randomAccess();
+		final Cursor<DoubleType> cursor = gradient.localizingCursor();
+		while (cursor.hasNext()) {
+			cursor.fwd();
+			ra.setPosition(cursor);
+			ra.fwd(0);
+			double dx = ra.get().get();
+			ra.move(-2, 0);
+			dx -= ra.get().get();
+			ra.fwd(0);
+			ra.fwd(1);
+			double dy = ra.get().get();
+			ra.move(-2, 1);
+			dy -= ra.get().get();
+			cursor.get().set((dx * directionX + dy * directionY) / 2);
+		}
 		return gradient;
+	}
+
+	private boolean isVertical() {
+		return directionX == 0 && directionY == 1;
 	}
 
 	/**
@@ -286,9 +321,26 @@ public class DNAFinder<T extends RealType<T> & NativeType<T>> {
 		final List<DNASegment> segments = minimumContinuity > 0 ? linkContinuous(
 			images, topPeaks, bottomPeaks) : linkNearest(images, topPeaks,
 				bottomPeaks);
-		if (fit && fitSecondOrder) for (DNASegment segment : segments)
+		if (fit && images.secondOrder != null) for (DNASegment segment : segments)
 			fitSecondOrder(images, segment);
 		return segments;
+	}
+
+	private Peak getExpectedBottom(final Peak top) {
+		return new Peak(top.getX() + optimalDNALength * directionX, top.getY() +
+			optimalDNALength * directionY, 0, 0, 0, 0);
+	}
+
+	/** Distance between two ends in the direction of the DNAs. */
+	private double along(final Peak top, final Peak bottom) {
+		return (bottom.getX() - top.getX()) * directionX + (bottom.getY() - top
+			.getY()) * directionY;
+	}
+
+	/** Distance between two ends to the side. */
+	private double across(final Peak top, final Peak bottom) {
+		return (bottom.getX() - top.getX()) * directionY - (bottom.getY() - top
+			.getY()) * directionX;
 	}
 
 	/** Links each top end to the bottom end nearest to the expected position. */
@@ -302,11 +354,10 @@ public class DNAFinder<T extends RealType<T> & NativeType<T>> {
 		final RandomAccess<T> ra = Views.extendMirrorSingle(images.img)
 			.randomAccess();
 		for (Peak p : topPeaks) {
-			radiusSearch.search(new Peak(p.getX(), p.getY() + optimalDNALength, 0, 0,
-				0, 0), yDNAEndSearchRadius, true);
+			radiusSearch.search(getExpectedBottom(p), yDNAEndSearchRadius, true);
 			if (radiusSearch.numNeighbors() == 0) continue;
 			final Peak bottomEdge = radiusSearch.getSampler(0).get();
-			if (Math.abs(bottomEdge.getX() - p.getX()) >= xDNAEndSearchRadius ||
+			if (Math.abs(across(p, bottomEdge)) >= xDNAEndSearchRadius ||
 				!bottomEdge.isValid()) continue;
 			final DNASegment segment = new DNASegment(p.getX(), p.getY(), bottomEdge
 				.getX(), bottomEdge.getY());
@@ -332,13 +383,12 @@ public class DNAFinder<T extends RealType<T> & NativeType<T>> {
 		final double radius = Math.hypot(xDNAEndSearchRadius, yDNAEndSearchRadius);
 		final List<Link> links = new ArrayList<>();
 		for (Peak top : topPeaks) {
-			radiusSearch.search(new Peak(top.getX(), top.getY() + optimalDNALength, 0,
-				0, 0, 0), radius, false);
+			radiusSearch.search(getExpectedBottom(top), radius, false);
 			for (int i = 0; i < radiusSearch.numNeighbors(); i++) {
 				final Peak bottom = radiusSearch.getSampler(i).get();
-				if (Math.abs(bottom.getX() - top.getX()) > xDNAEndSearchRadius || Math
-					.abs(bottom.getY() - top.getY() -
-						optimalDNALength) > yDNAEndSearchRadius) continue;
+				if (Math.abs(across(top, bottom)) > xDNAEndSearchRadius || Math.abs(
+					along(top, bottom) - optimalDNALength) > yDNAEndSearchRadius)
+					continue;
 				final DNASegment segment = new DNASegment(top.getX(), top.getY(), bottom
 					.getX(), bottom.getY());
 				segment.setContinuity(calcContinuity(images, segment));
@@ -403,7 +453,8 @@ public class DNAFinder<T extends RealType<T> & NativeType<T>> {
 		final RealRandomAccess<T> ra = Views.interpolate(Views.extendMirrorSingle(
 			images.img), new NLinearInterpolatorFactory<>()).realRandomAccess();
 		final double x1 = segment.getX1(), y1 = segment.getY1();
-		final int n = (int) Math.round(segment.getY2() - y1) + 1;
+		final int n = (int) Math.round((segment.getX2() - x1) * directionX +
+			(segment.getY2() - y1) * directionY) + 1;
 		if (n < 8) return 0;
 		final double dx = (segment.getX2() - x1) / (n - 1);
 		final double dy = (segment.getY2() - y1) / (n - 1);
@@ -413,12 +464,12 @@ public class DNAFinder<T extends RealType<T> & NativeType<T>> {
 		final double[] signal = new double[n];
 		for (int i = 0; i < n; i++) {
 			final double x = x1 + i * dx, y = y1 + i * dy;
-			final double line = (value(ra, x - 1, y) + value(ra, x, y) + value(ra, x +
-				1, y)) / 3;
-			final double left = (value(ra, x - side, y) + value(ra, x - side - 1,
-				y)) / 2;
-			final double right = (value(ra, x + side, y) + value(ra, x + side + 1,
-				y)) / 2;
+			final double line = (value(ra, x, y, -1) + value(ra, x, y, 0) + value(ra,
+				x, y, 1)) / 3;
+			final double left = (value(ra, x, y, -side) + value(ra, x, y, -side -
+				1)) / 2;
+			final double right = (value(ra, x, y, side) + value(ra, x, y, side +
+				1)) / 2;
 			// There may be another DNA on one side.
 			signal[i] = line - Math.min(left, right);
 		}
@@ -440,11 +491,12 @@ public class DNAFinder<T extends RealType<T> & NativeType<T>> {
 		return Math.max(0, Math.min(1, weak / ends));
 	}
 
-	private static <R extends RealType<R>> double value(
-		final RealRandomAccess<R> ra, final double x, final double y)
+	/** The value at a distance to the side of a position on a DNA. */
+	private <R extends RealType<R>> double value(final RealRandomAccess<R> ra,
+		final double x, final double y, final double side)
 	{
-		ra.setPosition(x, 0);
-		ra.setPosition(y, 1);
+		ra.setPosition(x + side * directionY, 0);
+		ra.setPosition(y - side * directionX, 1);
 		return ra.get().getRealDouble();
 	}
 
@@ -480,6 +532,34 @@ public class DNAFinder<T extends RealType<T> & NativeType<T>> {
 	}
 
 	private void calcSegmentProperties(RandomAccess<T> ra, DNASegment segment) {
+		final DoubleColumn col = isVertical()
+			? getVerticalProfile(ra, segment) : getProfile(ra, segment);
+
+		MarsTable table = new MarsTable();
+		table.add(col);
+
+		segment.setVariance(table.variance("col"));
+		segment.setMedianIntensity((int) table.median("col"));
+	}
+
+	private DoubleColumn getProfile(final RandomAccess<T> ra,
+		final DNASegment segment)
+	{
+		final double dx = segment.getX2() - segment.getX1();
+		final double dy = segment.getY2() - segment.getY1();
+		final int steps = (int) Math.max(1, Math.round(Math.max(Math.abs(dx), Math
+			.abs(dy))));
+		final DoubleColumn col = new DoubleColumn("col");
+		for (int i = 0; i <= steps; i++)
+			col.add(ra.setPositionAndGet(Math.round(segment.getX1() + dx * i / steps),
+				Math.round(segment.getY1() + dy * i / steps)).getRealDouble());
+		return col;
+	}
+
+	/** One pixel for each Y, rounded as always. */
+	private DoubleColumn getVerticalProfile(final RandomAccess<T> ra,
+		final DNASegment segment)
+	{
 		int x1 = (int) segment.getX1();
 		int y1 = (int) segment.getY1();
 
@@ -503,12 +583,7 @@ public class DNAFinder<T extends RealType<T> & NativeType<T>> {
 
 			col.add(ra.setPositionAndGet(x, y).getRealDouble());
 		}
-
-		MarsTable table = new MarsTable();
-		table.add(col);
-
-		segment.setVariance(table.variance("col"));
-		segment.setMedianIntensity((int) table.median("col"));
+		return col;
 	}
 
 	public void setGaussianSigma(double gaussSigma) {
@@ -578,6 +653,27 @@ public class DNAFinder<T extends RealType<T> & NativeType<T>> {
 		return optimalDNALength;
 	}
 
+	/**
+	 * Direction of the DNAs in degrees, from the first to the second end: 0 is to
+	 * the right in the image, 90, the default, down, 180 to the left and 270 up.
+	 */
+	public void setAngle(final double angle) {
+		this.angle = angle;
+		directionX = round(Math.cos(Math.toRadians(angle)));
+		directionY = round(Math.sin(Math.toRadians(angle)));
+	}
+
+	public double getAngle() {
+		return angle;
+	}
+
+	/** Exact values for multiples of 90 degrees. */
+	private static double round(final double value) {
+		final double rounded = Math.rint(value);
+		return Math.abs(value - rounded) < 1e-12 ? rounded : value;
+	}
+
+	/** How much shorter or longer DNAs can be, in their direction. */
 	public void setYDNAEndSearchRadius(int yDNAEndSearchRadius) {
 		this.yDNAEndSearchRadius = yDNAEndSearchRadius;
 	}
@@ -586,6 +682,7 @@ public class DNAFinder<T extends RealType<T> & NativeType<T>> {
 		return yDNAEndSearchRadius;
 	}
 
+	/** How far the second end can be to the side of the direction of the DNAs. */
 	public void setXDNAEndSearchRadius(int xDNAEndSearchRadius) {
 		this.xDNAEndSearchRadius = xDNAEndSearchRadius;
 	}
@@ -634,6 +731,7 @@ public class DNAFinder<T extends RealType<T> & NativeType<T>> {
 		return fit;
 	}
 
+	/** Only used for vertical DNAs, with an angle of 90 degrees. */
 	public void setFitSecondOrder(boolean fitSecondOrder) {
 		this.fitSecondOrder = fitSecondOrder;
 	}

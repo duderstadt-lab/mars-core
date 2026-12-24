@@ -29,6 +29,8 @@
 
 package de.mpg.biochem.mars.image;
 
+import java.awt.geom.Line2D;
+
 import net.imglib2.RealLocalizable;
 
 public class DNASegment implements RealLocalizable {
@@ -93,6 +95,20 @@ public class DNASegment implements RealLocalizable {
 		return Math.sqrt((x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1));
 	}
 	
+	/**
+	 * Direction from the first to the second end in degrees, from 0 to 360: 0 is
+	 * to the right in the image, 90 down, 180 to the left and 270 up.
+	 */
+	public double getAngle() {
+		final double angle = Math.toDegrees(Math.atan2(y2 - y1, x2 - x1));
+		return angle < 0 ? angle + 360 : angle;
+	}
+
+	/** Distance of a position from the nearest point between the ends. */
+	public double getDistance(final double x, final double y) {
+		return Line2D.ptSegDist(x1, y1, x2, y2, x, y);
+	}
+
 	public double getPositionOnDNA(double x, double y, double DNALength) {
 		//return Math.sqrt((x - x1) * (x - x1) + (y - y1) * (y - y1)) *
 		//	(DNALength / getLength());

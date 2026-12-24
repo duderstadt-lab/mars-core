@@ -257,6 +257,56 @@ public class DNAFinderCommandTest {
 		}
 	}
 
+	/** Finds DNAs in any direction, starting with the end the angle points from. */
+	@Test
+	void findsDNAsAtAnyAngle() {
+		for (double angle = 0; angle < 360; angle += 15) {
+			final double dx = 15 * Math.cos(Math.toRadians(angle));
+			final double dy = 15 * Math.sin(Math.toRadians(angle));
+			final DNAFinderCommand finder = new DNAFinderCommand();
+			finder.setContext(context);
+			finder.setDataset(simulateDNA(35 - dx, 30 - dy, 35 + dx, 30 + dy));
+			finder.setT(0);
+			finder.setOptimalDNALength(30);
+			finder.setAngle(angle);
+			finder.setGenerateDNATable(true);
+
+			finder.run();
+			final MarsTable table = finder.getDNATable();
+			assertEquals(1, table.getRowCount(), "Angle " + angle);
+			assertEquals(35 - dx, table.getValue(DNASegment.X1, 0), 0.5);
+			assertEquals(30 - dy, table.getValue(DNASegment.Y1, 0), 0.5);
+			assertEquals(35 + dx, table.getValue(DNASegment.X2, 0), 0.5);
+			assertEquals(30 + dy, table.getValue(DNASegment.Y2, 0), 0.5);
+			assertTrue(table.getValue(DNASegment.CONTINUITY, 0) > 0.7);
+			assertTrue(table.getValue(DNASegment.MEDIAN_INTENSITY, 0) > 1000);
+
+			// Not across.
+			finder.setAngle((angle + 90) % 360);
+			finder.run();
+			assertEquals(0, finder.getDNATable().getRowCount(), "Angle " + angle);
+		}
+	}
+
+	private Dataset simulateDNA(final double x1, final double y1,
+		final double x2, final double y2)
+	{
+		final Dataset dataset = datasetService.create(new long[] { 70, 60, 2 },
+			"DNA", new AxisType[] { Axes.X, Axes.Y, Axes.TIME }, 16, false, false);
+		final Random random = new Random(1);
+		final RandomAccess<? extends RealType<?>> ra = dataset.getImgPlus()
+			.randomAccess();
+		for (int x = 0; x < 70; x++)
+			for (int y = 0; y < 60; y++) {
+				double value = 500 + 10 * random.nextGaussian();
+				for (int i = 0; i <= 60; i++)
+					value += new Gaussian2D(0, 400, x1 + (x2 - x1) * i / 60, y1 + (y2 -
+						y1) * i / 60, 1.5).getValue(x, y);
+				ra.setPositionAndGet(x, y, 0).setReal(value);
+			}
+		return dataset;
+	}
+
 	/**
 	 * A DNA at X = 20 from Y = 15 to 45 and two spots at X = 50, with their outer
 	 * edges at about the same Y.

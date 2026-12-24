@@ -97,11 +97,13 @@ import ij.gui.Roi;
 import ij.plugin.frame.RoiManager;
 
 /**
- * This command finds the location of vertically aligned DNA molecules.
+ * This command finds the location of DNA molecules that are aligned in one
+ * direction, by default vertically.
  * <p>
- * The vertical gradient of the image is calculated and a DoG filter is applied.
+ * The gradient of the image in this direction is calculated and a DoG filter is
+ * applied.
  * The resulting image is searched for pairs of positive and negative peaks.
- * Vertically aligned pairs within the ranges provided that have signal all the
+ * Aligned pairs within the ranges provided that have signal all the
  * way between them are considered DNA molecules. The ends are fit with subpixel
  * accuracy.
  * </p>
@@ -169,7 +171,7 @@ public class DNAFinderCommand extends DynamicCommand implements Command,
 
 	@Parameter(visibility = ItemVisibility.MESSAGE,
 		style = "group:Input, align:center", persist = false)
-	private String inputDetails = "Images with Y-axis aligned DNA molecules";
+	private String inputDetails = "Images with DNA molecules aligned in one direction";
 
 	@Parameter(visibility = ItemVisibility.MESSAGE, style = "image, group:Input",
 		persist = false)
@@ -198,6 +200,16 @@ public class DNAFinderCommand extends DynamicCommand implements Command,
 	@Parameter(label = "DNA length (pixels)", min = "1", style = "group:Find")
 	private int optimalDNALength = 38;
 
+	@Parameter(label = "Angle (degrees)", min = "0", max = "360",
+		description = "Direction from the start to the end of the DNAs: 0 is right, 90 is down, 180 is left, 270 is up",
+		style = "group:Find")
+	private double angle = 90;
+
+	@Parameter(label = "Use line selection",
+		description = "Uses the length and angle of a line drawn along a DNA",
+		style = "group:Find", callback = "useLineSelection", persist = false)
+	private Button lineSelectionButton;
+
 	@Parameter(label = "Length tolerance (pixels)", min = "0",
 		description = "DNAs can be this much shorter or longer",
 		style = "group:Find")
@@ -220,7 +232,7 @@ public class DNAFinderCommand extends DynamicCommand implements Command,
 	private String advancedGroup = "Advanced";
 
 	@Parameter(label = "Maximum tilt (pixels)", min = "0",
-		description = "Largest difference in X between the ends of a DNA",
+		description = "How far the ends of a DNA can deviate to the side of its direction",
 		style = "group:Advanced")
 	private int maximumTilt = 3;
 
@@ -488,6 +500,7 @@ public class DNAFinderCommand extends DynamicCommand implements Command,
 		DNAFinder<T> dnaFinder = new DNAFinder<>(opService);
 		dnaFinder.setGaussianSigma(gaussSigma);
 		dnaFinder.setOptimalDNALength(optimalDNALength);
+		dnaFinder.setAngle(angle);
 		dnaFinder.setMinimumDistance(minimumDistance);
 		dnaFinder.setYDNAEndSearchRadius(yDNAEndSearchRadius);
 		dnaFinder.setDogFilterRadius(dogFilterRadius);
@@ -710,6 +723,25 @@ public class DNAFinderCommand extends DynamicCommand implements Command,
 		return (int) value + "";
 	}
 
+	/** Called when the button below the angle is pressed. */
+	@SuppressWarnings("unused")
+	protected void useLineSelection() {
+		// The preview removes it from the image.
+		final Roi roi = image == null ? null : image.getRoi() != null ? image
+			.getRoi() : imageRoi;
+		if (!(roi instanceof Line) || ((Line) roi).getRawLength() < 1) {
+			uiService.showDialog(
+				"There is no line selection. Draw a line from the start to the end of a typical DNA with the straight line tool first.",
+				MessageType.ERROR_MESSAGE, OptionType.DEFAULT_OPTION);
+			return;
+		}
+		final Line line = (Line) roi;
+		final DNASegment segment = new DNASegment(line.x1d, line.y1d, line.x2d,
+			line.y2d);
+		optimalDNALength = (int) Math.round(segment.getLength());
+		angle = Math.round(segment.getAngle() * 10) / 10.0;
+	}
+
 	/** Called when the openWebPage button is pressed. */
 	@SuppressWarnings("unused")
 	protected void openWebPage() {
@@ -762,6 +794,7 @@ public class DNAFinderCommand extends DynamicCommand implements Command,
 		builder.addParameter("Minimum distance", String.valueOf(minimumDistance));
 		builder.addParameter("Optimal DNA length", String.valueOf(
 			optimalDNALength));
+		builder.addParameter("Angle", String.valueOf(angle));
 		builder.addParameter("DNA end search radius Y", String.valueOf(
 			yDNAEndSearchRadius));
 		builder.addParameter("Fit radius", String.valueOf(fitRadius));
@@ -914,6 +947,18 @@ public class DNAFinderCommand extends DynamicCommand implements Command,
 
 	public int getOptimalDNALength() {
 		return optimalDNALength;
+	}
+
+	/**
+	 * Direction of the DNAs in degrees, from the first to the second end: 0 is to
+	 * the right in the image, 90, the default, down, 180 to the left and 270 up.
+	 */
+	public void setAngle(double angle) {
+		this.angle = angle;
+	}
+
+	public double getAngle() {
+		return angle;
 	}
 
 	public void setYDNAEndSearchRadius(int yDNAEndSearchRadius) {

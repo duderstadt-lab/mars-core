@@ -36,7 +36,6 @@ import net.imglib2.KDTree;
 import net.imglib2.RealLocalizable;
 import net.imglib2.neighborsearch.RadiusNeighborSearchOnKDTree;
 
-import org.apache.commons.math3.stat.regression.SimpleRegression;
 import org.scijava.ItemIO;
 import org.scijava.ItemVisibility;
 import org.scijava.app.StatusService;
@@ -375,7 +374,7 @@ public class BuildDnaArchiveCommand extends DynamicCommand implements Command,
 				}
 			}
 
-			// Distance from the DNA top END
+			// Distance from the start of the DNA
 			DoubleColumn dnaPositionColumn = new DoubleColumn(name + "_" + index +
 				"_Position_on_DNA");
 			for (int row = 0; row < table.getRowCount(); row++) {
@@ -421,53 +420,14 @@ public class BuildDnaArchiveCommand extends DynamicCommand implements Command,
 		archivePositionSearcher.search(dnaSegment, radius + dnaSegment.getLength() / 2,
 			false);
 
-		// build DNA fit
-		double x1 = dnaSegment.getX1();
-		double y1 = dnaSegment.getY1();
-
-		double x2 = dnaSegment.getX2();
-		double y2 = dnaSegment.getY2();
-
 		for (int j = 0; j < archivePositionSearcher.numNeighbors(); j++) {
 			MoleculePosition moleculePosition = archivePositionSearcher.getSampler(j)
 				.get();
 
-			double distance;
-
-			// Before we add the molecules we need to constrain positions to just
-			// within radius of DNA.
-			if (moleculePosition.getY() < y1) {
-				// the molecules are above the DNA
-				distance = Math.sqrt((moleculePosition.getX() - x1) * (moleculePosition
-					.getX() - x1) + (moleculePosition.getY() - y1) * (moleculePosition
-						.getY() - y1));
-			}
-			else if (moleculePosition.getY() > y2) {
-				distance = Math.sqrt((moleculePosition.getX() - x2) * (moleculePosition
-					.getX() - x2) + (moleculePosition.getY() - y2) * (moleculePosition
-						.getY() - y2));
-			}
-			else {
-				// find the x center position of the DNA for the molecule y position.
-
-				// If there is no intercept just take top x1.
-				double DNAx;
-				if (x1 == x2) DNAx = x1;
-				else {
-						SimpleRegression linearFit = new SimpleRegression(true);
-						linearFit.addData(x1, y1);
-						linearFit.addData(x2, y2);
-						DNAx = (moleculePosition.getY() - linearFit.getIntercept()) / linearFit.getSlope();
-				}
-
-				distance = Math.abs(moleculePosition.getX() - DNAx);
-			}
-
-			// other conditions
-
-			if (distance < radius) {
-				moleculesLocated.add(archive.get(moleculePosition.getUID()));
-			}
+			// The search was in a circle around the whole DNA.
+			if (dnaSegment.getDistance(moleculePosition.getX(), moleculePosition
+				.getY()) < radius) moleculesLocated.add(archive.get(moleculePosition
+					.getUID()));
 		}
 
 		return moleculesLocated;
